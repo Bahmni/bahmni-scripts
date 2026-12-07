@@ -110,9 +110,7 @@ else
 fi
 
 # ─── Single-instance lock ─────────────────────────────────────────────────────
-# Prevents two simultaneous runs from colliding on the same obs/orders rows.
-# Uses a PID file instead of flock so it works on macOS (bash 3.2) and Linux.
-# Scoped to the target database — parallel runs against different DBs are fine.
+# PID file (not flock, for macOS/Linux portability), scoped per database.
 LOCK_FILE="/tmp/legacy_disposition_migration_${DB_NAME}.lock"
 
 if [[ -f "$LOCK_FILE" ]]; then
@@ -208,20 +206,18 @@ echo "    Disposition obs (value_coded = Admit/Discharge/Transfer/Undo"
 echo "    Discharge) + sibling Disposition Note obs (same obs_group_id)"
 echo "    -> one new orders row per Disposition obs"
 echo ""
-echo "  - SCOPE      : non-voided Disposition obs only (emrapi code 'Disposition')"
+echo "  - SCOPE      : all Disposition obs (emrapi code 'Disposition'), voided included —"
+echo "                 a voided source obs is migrated as a voided order, carrying over"
+echo "                 the original voided_by/date_voided/void_reason"
 echo "  - MODE       : Full (all pending) or Batch (specify an obs_id range)"
 echo "  - CHUNKED    : processed in obs_id-range chunks of $(fmt_num "$CHUNK_SIZE"), one transaction per chunk"
 echo "  - IDEMPOTENT : legacy_disposition_migration_log.source_obs_id is unique;"
 echo "                 re-running inserts 0 new rows for already-migrated obs"
 echo "  - READ-ONLY  : obs is only ever read, never modified or voided"
-echo "  - FULFILLER  : fulfiller_status is set to COMPLETED only if a real"
-echo "                 fulfilling encounter (per fhir2Extension.adtDispositionRules,"
-echo "                 same rule the live duplicate-order check uses) already"
-echo "                 happened after the disposition date in that visit — e.g. an"
-echo "                 Admit is COMPLETED only once an ADMISSION encounter followed"
-echo "                 it. Otherwise fulfiller_status is left NULL (open), matching"
-echo "                 what BAH-5066 leaves on a newly created, not-yet-fulfilled"
-echo "                 disposition today."
+echo "  - FULFILLER  : NULL for a voided source obs (a retracted disposition never completed);"
+echo "                 otherwise COMPLETED if the source visit is already closed (nothing can"
+echo "                 act on it any more), or if a real fulfilling encounter already happened"
+echo "                 after it in an open visit (per fhir2Extension.adtDispositionRules); else NULL (open)"
 echo "  - BATCH LOG  : each run tags a batch ID; roll back with data-rollback-legacy-disposition-migration.sh -b <batch_id>"
 echo ""
 if [[ -n "$DOCKER_CONTAINER" ]]; then
@@ -301,13 +297,11 @@ fi
 log "ADT Order order_type_id=$ADT_ORDER_TYPE_ID, Outpatient care_setting_id=$OUTPATIENT_CARE_SETTING_ID, Disposition concept_id=$DISPOSITION_CONCEPT_ID, fallback provider_id=$FALLBACK_PROVIDER_ID"
 
 # ─── Fulfillment rules (fhir2Extension.adtDispositionRules) ────────────────────
-# A migrated order should read as COMPLETED, not open/active, if the
-# disposition it represents was actually carried out — e.g. an Admit is only
-# "done" once the patient was really admitted (an ADMISSION encounter exists
-# after it in the same visit). This mirrors DispositionOrderLifecycleServiceImpl
-# .isFulfilled(), which reads the same global property for the live
-# duplicate-order check, so a migrated order's completeness is judged by the
-# exact same rule as a brand-new one.
+# Mirrors DispositionOrderLifecycleServiceImpl.isFulfilled() so a migrated
+# order's completeness is judged by the same rule as a brand-new one.
+# Closed-visit shortcut: a disposition on an already-closed/voided visit is
+# unconditionally COMPLETED (nothing can ever act on it again); only an order
+# on a still-open visit falls through to the per-code encounter check below.
 ADT_RULES_JSON=$("${MYSQL_PIPE_CMD[@]}" --skip-column-names 2>"$STDERR_TMP" <<EOF
 SELECT property_value FROM global_property WHERE property = '$ADT_DISPOSITION_RULES_PROPERTY' LIMIT 1;
 EOF
@@ -319,12 +313,9 @@ if [[ -z "$ADT_RULES_JSON" || "$ADT_RULES_JSON" == "NULL" ]]; then
     exit 1
 fi
 
-# For each code, resolve: the fulfilling encounter_type_ids (comma-separated,
-# or empty if none configured / the type doesn't exist) and whether
-# fulfillment is detected by voiding rather than by a plain encounter date.
-# Kept as plain shell variables (not an associative array) for bash 3.2
-# compatibility (macOS), same constraint already followed by the rest of this
-# migration and by medication_notes_migration/.
+# Per code: resolve fulfilling encounter_type_ids and whether fulfillment is
+# by-voiding. Plain shell variables, not an associative array, for bash 3.2
+# (macOS) compatibility.
 for CODE in $DISPOSITION_CODES; do
     ENC_TYPE_NAMES_JSON=$("${MYSQL_PIPE_CMD[@]}" --skip-column-names 2>"$STDERR_TMP" <<EOF
 SELECT JSON_EXTRACT('$ADT_RULES_JSON', '\$."$CODE".fulfilledByEncounterTypes');
@@ -357,8 +348,11 @@ EOF
         TRANSFER) TRANSFER_ENC_TYPE_IDS="$ENC_TYPE_IDS"; TRANSFER_BY_VOIDING="$FULFILLED_BY_VOIDING" ;;
         UNDO_DISCHARGE) UNDO_DISCHARGE_ENC_TYPE_IDS="$ENC_TYPE_IDS"; UNDO_DISCHARGE_BY_VOIDING="$FULFILLED_BY_VOIDING" ;;
     esac
-    log "Fulfillment rule for $CODE: encounter_type_ids=[${ENC_TYPE_IDS:-none}] byVoiding=${FULFILLED_BY_VOIDING:-false}"
+    VOIDING_TAG=""
+    [[ "$FULFILLED_BY_VOIDING" == *true* ]] && VOIDING_TAG=" byVoiding"
+    RULE_SUMMARY="${RULE_SUMMARY:-}${RULE_SUMMARY:+, }$CODE=[${ENC_TYPE_IDS:-none}]$VOIDING_TAG"
 done
+log "Fulfillment rules resolved: $RULE_SUMMARY"
 
 # Normalize to SQL-safe values: a non-matching id list (-1) so the IN(...)
 # clause is always valid SQL, and a 0/1 flag instead of the JSON 'true'/'false'
@@ -373,17 +367,19 @@ done
 [[ "$UNDO_DISCHARGE_BY_VOIDING" == *true* ]] && UNDO_DISCHARGE_BY_VOIDING_FLAG=1 || UNDO_DISCHARGE_BY_VOIDING_FLAG=0
 
 # Single SQL expression reused in every chunk's INSERT, deciding fulfiller_status
-# per row from its disposition code and the rules resolved above. A disposition
-# is COMPLETED only if a real fulfilling encounter (or, for Undo Discharge, a
-# voided Discharge encounter) happened after it in the same visit — otherwise
-# NULL (open), same as a freshly created, not-yet-fulfilled live disposition.
-# This intentionally scopes to encounters sharing the source encounter's
-# visit_id; it does not replicate the live service's extra handling of
-# visit-less encounters within the visit's time window (a narrow edge case —
-# see data_migration.md Section 5).
+# per row. COMPLETED only if a real fulfilling encounter (or, for Undo
+# Discharge, a voided Discharge encounter) happened after it in the same
+# visit — otherwise NULL (open). A voided source obs always gets NULL here
+# (voided=1 on the migrated order itself is what actually excludes it from
+# live queries; this just avoids mislabelling it as fulfilled).
+# Scopes to encounters sharing the source encounter's visit_id — does not
+# replicate the live service's visit-less-encounter handling (data_migration.md
+# Section 5).
 fulfiller_status_case_expr() {
     cat <<SQL
 CASE
+  WHEN p.source_obs_voided THEN NULL
+  WHEN p.visit_is_closed THEN 'COMPLETED'
   WHEN p.disposition_code = 'ADMIT' AND EXISTS (
     SELECT 1 FROM encounter fe
     WHERE fe.visit_id = p.visit_id
@@ -418,11 +414,9 @@ SQL
 }
 
 # ─── Migration log table ──────────────────────────────────────────────────────
-# One row per source Disposition obs actually migrated. uk_source_obs is the
-# idempotency guard — since this migration INSERTs new orders rows rather
-# than UPDATEing existing ones (unlike BAH-4996), there is no NULL-column
-# guard available on `orders` itself, so this table is the only way to know
-# an obs was already migrated. It also gives the rollback script exactly
+# One row per source Disposition obs migrated. uk_source_obs is the
+# idempotency guard (this migration INSERTs rather than UPDATEs, so there's
+# no column on `orders` itself to check). Also lets rollback find exactly
 # which orders a given batch created.
 log "Creating legacy_disposition_migration_log table if not exists..."
 "${MYSQL_PIPE_CMD[@]}" 2>"$STDERR_TMP" <<'INITSQL'
@@ -450,7 +444,6 @@ pending_predicate() {
   SELECT COUNT(*)
   FROM obs d
   WHERE d.concept_id = $DISPOSITION_CONCEPT_ID
-    AND d.voided = 0
     AND d.value_coded IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM legacy_disposition_migration_log log WHERE log.source_obs_id = d.obs_id)
     AND $range
@@ -468,14 +461,16 @@ EOF
 )
 flush_stderr
 
-VOIDED_SKIPPED=$("${MYSQL_PIPE_CMD[@]}" --skip-column-names 2>"$STDERR_TMP" <<EOF
-SELECT COUNT(*) FROM obs d WHERE d.concept_id = $DISPOSITION_CONCEPT_ID AND d.voided = 1;
+VOIDED_INCLUDED=$("${MYSQL_PIPE_CMD[@]}" --skip-column-names 2>"$STDERR_TMP" <<EOF
+SELECT COUNT(*) FROM obs d
+WHERE d.concept_id = $DISPOSITION_CONCEPT_ID AND d.voided = 1 AND d.value_coded IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM legacy_disposition_migration_log log WHERE log.source_obs_id = d.obs_id);
 EOF
 )
 flush_stderr
 
-echo "  Legacy disposition obs pending migration : $(fmt_num "$PENDING_COUNT")"
-echo "  Voided disposition obs (always skipped)  : $(fmt_num "$VOIDED_SKIPPED")"
+echo "  Legacy disposition obs pending migration     : $(fmt_num "$PENDING_COUNT")"
+echo "  ...of which voided (migrated as voided orders): $(fmt_num "$VOIDED_INCLUDED")"
 echo ""
 
 if [[ "$PENDING_COUNT" -eq 0 ]]; then
@@ -488,7 +483,6 @@ FULL_RANGE_ROW=$("${MYSQL_PIPE_CMD[@]}" --skip-column-names 2>"$STDERR_TMP" <<EO
 SELECT MIN(d.obs_id), MAX(d.obs_id)
 FROM obs d
 WHERE d.concept_id = $DISPOSITION_CONCEPT_ID
-  AND d.voided = 0
   AND d.value_coded IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM legacy_disposition_migration_log log WHERE log.source_obs_id = d.obs_id);
 EOF
@@ -626,10 +620,8 @@ if [[ "$CONFIRM" != "yes" ]]; then
 fi
 
 # ─── Optional backup ──────────────────────────────────────────────────────────
-# This script does not take its own backup — data-backup-legacy-disposition-migration.sh
-# owns that logic (single source of truth, matches the other migrations' convention
-# of a standalone backup script). It can optionally be invoked here for convenience,
-# using the same connection details already gathered above.
+# Backup logic lives in data-backup-legacy-disposition-migration.sh; invoked
+# here only for convenience, reusing the connection details gathered above.
 BACKUP_SCRIPT="$SCRIPT_DIR/data-backup-legacy-disposition-migration.sh"
 BACKUP_FILE=""
 
@@ -701,10 +693,19 @@ START TRANSACTION;
 SET @now = NOW();
 
 -- Rows of this chunk still pending, with the answer concept + sibling note
--- resolved. value_coded on the Disposition obs IS the answer concept (Admit
--- Patient / Discharge Patient / Transfer Patient / Undo Discharge) — this is
--- what resolves to ADMIT/DISCHARGE/TRANSFER/UNDO_DISCHARGE via the emrapi
--- mapping already read by DispositionOrderTypeResolverImpl at order-save time.
+-- resolved. value_coded on the Disposition obs resolves to
+-- ADMIT/DISCHARGE/TRANSFER/UNDO_DISCHARGE via the same emrapi mapping
+-- DispositionOrderTypeResolverImpl reads at order-save time. Voided
+-- Disposition obs are migrated too (as a voided order); the note match looks
+-- for a sibling in the same group with the same voided state.
+--
+-- Scalar correlated subquery, not a JOIN: a "Disposition Concept Set"
+-- obs_group_id is not always one Disposition + one Note pair — real data has
+-- multiple disposition actions nested under one shared group obs on the same
+-- encounter, each with its own Note. A plain JOIN fans out 1:N and violates
+-- uk_source_obs. The subquery instead picks exactly one note — the closest by
+-- date_created (ties broken by obs_id) — correctly pairing each disposition
+-- with its own note even when several pairs share one group.
 DROP TEMPORARY TABLE IF EXISTS tmp_pending;
 CREATE TEMPORARY TABLE tmp_pending AS
 SELECT
@@ -713,37 +714,43 @@ SELECT
     d.person_id    AS patient_id,
     d.encounter_id AS encounter_id,
     e.visit_id     AS visit_id,
+    (v.visit_id IS NULL OR v.date_stopped IS NOT NULL OR v.voided = 1) AS visit_is_closed,
     d.value_coded  AS concept_id,
     d.obs_datetime AS scheduled_date,
     d.date_created AS date_activated,
     d.creator      AS creator_user_id,
-    n.value_text   AS note_text,
-    crt.code       AS disposition_code
+    (SELECT n.value_text FROM obs n
+      WHERE n.obs_group_id = d.obs_group_id
+        AND n.concept_id = $DISPOSITION_NOTE_CONCEPT_ID
+        AND n.voided = d.voided
+      ORDER BY ABS(TIMESTAMPDIFF(SECOND, n.date_created, d.date_created)) ASC, n.obs_id ASC
+      LIMIT 1) AS note_text,
+    crt.code       AS disposition_code,
+    d.voided       AS source_obs_voided,
+    d.voided_by    AS source_obs_voided_by,
+    d.date_voided  AS source_obs_date_voided,
+    d.void_reason  AS source_obs_void_reason
 FROM obs d
 JOIN encounter e ON e.encounter_id = d.encounter_id
-LEFT JOIN obs n
-    ON n.obs_group_id = d.obs_group_id
-   AND n.concept_id = $DISPOSITION_NOTE_CONCEPT_ID
-   AND n.voided = 0
+LEFT JOIN visit v ON v.visit_id = e.visit_id
 LEFT JOIN concept_reference_map crm
     ON crm.concept_id = d.value_coded
 LEFT JOIN concept_reference_term crt
     ON crt.concept_reference_term_id = crm.concept_reference_term_id
    AND crt.concept_source_id = (SELECT concept_source_id FROM concept_reference_source WHERE name = '$EMRAPI_SOURCE' LIMIT 1)
 WHERE d.concept_id = $DISPOSITION_CONCEPT_ID
-  AND d.voided = 0
   AND d.value_coded IS NOT NULL
   AND d.obs_id BETWEEN $CURRENT_OBS_ID AND $CHUNK_END
   AND NOT EXISTS (SELECT 1 FROM legacy_disposition_migration_log log WHERE log.source_obs_id = d.obs_id);
 
--- order_number uses the source obs_id directly (globally unique, already
--- known, no separate counter needed) instead of a bash-tracked sequence —
--- a per-chunk SQL session variable reset every chunk previously minted
+-- order_number uses the source obs_id directly (globally unique already) —
+-- a bash-tracked/per-chunk session-variable counter previously minted
 -- colliding order_numbers across chunks under high volume.
 INSERT INTO orders (
     uuid, order_type_id, concept_id, patient_id, encounter_id, care_setting,
     orderer, urgency, scheduled_date, date_activated, comment_to_fulfiller,
-    order_number, order_action, creator, date_created, fulfiller_status, voided
+    order_number, order_action, creator, date_created, fulfiller_status, voided,
+    voided_by, date_voided, void_reason
 )
 SELECT
     UUID(),
@@ -752,11 +759,9 @@ SELECT
     p.patient_id,
     p.encounter_id,
     $OUTPATIENT_CARE_SETTING_ID,
-    -- orderer: the provider record for the obs creator's person, same join
-    -- used elsewhere in bahmni-core's direct-SQL provider lookups. orderer is
-    -- NOT NULL on the orders table, and legacy data can have obs created by a pure
-    -- admin/system user with no provider record (e.g. user_id 1) — fall back
-    -- to a fixed default provider rather than failing the whole chunk.
+    -- orderer: provider record for the obs creator person; orderer is NOT
+    -- NULL on orders, and legacy obs can be created by an admin/system user
+    -- with no provider record — fall back to a fixed default provider.
     COALESCE(
       (SELECT pr.provider_id FROM provider pr
          JOIN users u ON u.user_id = p.creator_user_id
@@ -773,7 +778,10 @@ SELECT
     1,
     @now,
     $(fulfiller_status_case_expr),
-    0
+    p.source_obs_voided,
+    p.source_obs_voided_by,
+    p.source_obs_date_voided,
+    p.source_obs_void_reason
 FROM tmp_pending p;
 SET @rows_inserted = ROW_COUNT();
 

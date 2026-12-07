@@ -87,10 +87,26 @@ fi
 
 echo $$ > "$LOCK_FILE"
 
+STDERR_TMP=$(mktemp /tmp/legacy_disposition_rollback_stderr.XXXXXX)
+
 on_exit() {
+    rm -f "$STDERR_TMP" 2>/dev/null || true
     rm -f "$LOCK_FILE" 2>/dev/null || true
 }
 trap on_exit EXIT
+
+# Keeps mysql's stderr (e.g. the harmless password-on-cmdline warning) out of
+# the captured stdout value, so it can't corrupt a numeric -eq/-gt comparison
+# on the result. Same convention as data-migrate's flush_stderr/STDERR_TMP.
+run_query() {
+    local result
+    if ! result=$("${MYSQL_CMD[@]}" --skip-column-names -e "$1" 2>"$STDERR_TMP"); then
+        echo "  ERROR: Query failed."
+        cat "$STDERR_TMP" >&2
+        exit 1
+    fi
+    printf '%s' "$result"
+}
 
 # ─── Early connectivity check ────────────────────────────────────────────────
 CONN_TEST=$("${MYSQL_CMD[@]}" --skip-column-names -e "SELECT 1;" 2>&1) || true
@@ -105,11 +121,11 @@ fi
 echo ""
 
 # ─── Check that the migration log table exists ────────────────────────────────
-LOG_TABLE_EXISTS=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+LOG_TABLE_EXISTS=$(run_query "
 SELECT COUNT(*) FROM information_schema.tables
 WHERE table_schema = DATABASE()
   AND table_name = 'legacy_disposition_migration_log';
-" 2>&1)
+")
 
 if [[ "$LOG_TABLE_EXISTS" -eq 0 ]]; then
     echo "  ERROR: legacy_disposition_migration_log table does not exist."
@@ -123,7 +139,7 @@ if [[ -z "$BATCH_ID" ]]; then
     echo "  Available migration batches:"
     echo ""
 
-    BATCH_LIST=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+    BATCH_LIST=$(run_query "
     SELECT
         batch_id,
         COUNT(*)          AS orders_created,
@@ -132,7 +148,7 @@ if [[ -z "$BATCH_ID" ]]; then
     FROM legacy_disposition_migration_log
     GROUP BY batch_id
     ORDER BY MIN(migrated_at) DESC;
-    " 2>&1)
+    ")
 
     if [[ -z "$BATCH_LIST" ]]; then
         echo "  No migration batches found in legacy_disposition_migration_log."
@@ -173,11 +189,11 @@ if ! [[ "$BATCH_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 fi
 
 # ─── Validate the batch ID exists in the log ─────────────────────────────────
-AFFECTED_COUNT=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+AFFECTED_COUNT=$(run_query "
 SELECT COUNT(*)
 FROM legacy_disposition_migration_log
 WHERE batch_id = '$BATCH_ID';
-" 2>&1)
+")
 
 if [[ "$AFFECTED_COUNT" -eq 0 ]]; then
     echo "  ERROR: Batch ID '$BATCH_ID' not found in legacy_disposition_migration_log."
@@ -187,18 +203,15 @@ if [[ "$AFFECTED_COUNT" -eq 0 ]]; then
 fi
 
 # ─── Warn if any of this batch's orders were touched after migration ─────────
-# A clean rollback assumes nothing downstream has since referenced the
-# migrated orders (e.g. a disposition note edited via the app, or another
-# order superseding/discontinuing a migrated one). This is a best-effort
-# warning, not a hard block — a migrated order being voided after the fact is
-# expected and still safe to delete.
-MODIFIED_SINCE=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+# Best-effort warning, not a hard block — e.g. another order superseding a
+# migrated one. A migrated order being voided after the fact is still safe.
+MODIFIED_SINCE=$(run_query "
 SELECT COUNT(*)
 FROM orders o
 JOIN legacy_disposition_migration_log log ON log.migrated_order_id = o.order_id
 WHERE log.batch_id = '$BATCH_ID'
   AND o.previous_order_id IS NOT NULL;
-" 2>&1)
+")
 
 # ─── Warning ──────────────────────────────────────────────────────────────────
 echo "============================================================"

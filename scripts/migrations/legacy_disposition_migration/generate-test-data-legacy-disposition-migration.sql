@@ -4,11 +4,9 @@
 -- Generates N disposition "cases" — each a fresh Visit + a Consultation
 -- encounter carrying a Disposition obs (+ optional Disposition Note obs,
 -- grouped under a parent "Disposition Concept Set" obs, matching the real
--- legacy obs shape) — split across buckets covering disposition type,
--- note presence, voided-ness, and fulfillment state (whether a real
--- ADMISSION/DISCHARGE/TRANSFER encounter exists afterward in the same
--- visit, per fhir2Extension.adtDispositionRules — see
--- data-migrate-legacy-disposition-migration.sh).
+-- legacy obs shape) — split across buckets covering disposition type, note
+-- presence, voided-ness, fulfillment state, and visit state (open/stopped/
+-- voided, exercising the migration's closed-visit shortcut).
 --
 -- Every created visit_id is tracked in a scratch table
 -- (test_bah5286_bulk_visits) so cleanup can find everything this script
@@ -126,6 +124,11 @@ DELIMITER $$
 -- fulfilling_encounter_type_id : which encounter type fulfills this disposition (NULL for 'NONE')
 -- fulfilled_by_voiding : TRUE only for Undo Discharge — fulfillment is a DISCHARGE encounter being
 --                        voided afterward, not a new encounter being created
+-- visit_mode           : 'OPEN'    — visit left open; fulfiller_status decided purely by fulfillment_mode
+--                        'STOPPED' — visit closed before migration runs; closed-visit shortcut forces
+--                                    COMPLETED regardless of fulfillment_mode (paired with
+--                                    NOT_FULFILLED/FULFILLED_BEFORE buckets to prove it wins)
+--                        'VOIDED'  — visit itself voided; same forced-COMPLETED outcome
 CREATE PROCEDURE sp_create_disposition_case(
     IN tag VARCHAR(64),
     IN answer_concept_id INT,
@@ -133,7 +136,8 @@ CREATE PROCEDURE sp_create_disposition_case(
     IN voided_mode VARCHAR(20),
     IN fulfillment_mode VARCHAR(20),
     IN fulfilling_encounter_type_id INT,
-    IN fulfilled_by_voiding BOOLEAN
+    IN fulfilled_by_voiding BOOLEAN,
+    IN visit_mode VARCHAR(20)
 )
 BEGIN
     DECLARE v_visit_id INT;
@@ -142,10 +146,19 @@ BEGIN
     DECLARE v_disposition_obs_id BIGINT;
     DECLARE v_base_datetime DATETIME DEFAULT DATE_SUB(NOW(), INTERVAL 30 DAY);
     DECLARE v_is_voided TINYINT DEFAULT IF(voided_mode = 'VOIDED', 1, 0);
+    DECLARE v_visit_voided TINYINT DEFAULT IF(visit_mode = 'VOIDED', 1, 0);
+    -- Stopped/voided well after the disposition and any fulfilling encounter,
+    -- so the closed-visit check is the only thing that can explain COMPLETED
+    -- for the NOT_FULFILLED/FULFILLED_BEFORE cases these buckets use.
+    DECLARE v_visit_date_stopped DATETIME DEFAULT IF(
+        visit_mode IN ('STOPPED', 'VOIDED'),
+        DATE_ADD(v_base_datetime, INTERVAL 2 DAY),
+        NULL
+    );
 
     -- 1. Visit
-    INSERT INTO visit (patient_id, visit_type_id, date_started, location_id, creator, date_created, uuid, voided)
-    VALUES (@patient_id, @visit_type_id, v_base_datetime, @location_id, @creator, NOW(), UUID(), 0);
+    INSERT INTO visit (patient_id, visit_type_id, date_started, date_stopped, location_id, creator, date_created, uuid, voided)
+    VALUES (@patient_id, @visit_type_id, v_base_datetime, v_visit_date_stopped, @location_id, @creator, NOW(), UUID(), v_visit_voided);
     SET v_visit_id = LAST_INSERT_ID();
     INSERT INTO test_bah5286_bulk_visits (visit_id) VALUES (v_visit_id);
 
@@ -204,57 +217,73 @@ BEGIN
     DECLARE bucket INT;
 
     WHILE i <= num_cases DO
-        SET bucket = i MOD 20;
+        SET bucket = i MOD 24;
 
-        -- Bucket allocation (out of 20) — type x note x voided x fulfillment:
-        --  0-3  (20%): ADMIT,          note,    not voided, fulfilled (after)      -> COMPLETED
-        --  4-5  (10%): ADMIT,          no note, not voided, fulfilled (after)      -> COMPLETED
-        --  6-7  (10%): ADMIT,          no note, not voided, not fulfilled          -> open (NULL)
-        --  8    (5%):  ADMIT,          no note, VOIDED                             -> skipped entirely by migration
-        --  9-10 (10%): DISCHARGE,      note,    not voided, fulfilled (after)      -> COMPLETED
-        --  11   (5%):  DISCHARGE,      no note, not voided, not fulfilled          -> open (NULL)
-        --  12-13(10%): TRANSFER,       note,    not voided, fulfilled (after)      -> COMPLETED
-        --  14   (5%):  TRANSFER,       no note, not voided, not fulfilled          -> open (NULL)
-        --  15-16(10%): UNDO_DISCHARGE, note,    not voided, fulfilled (DISCHARGE encounter voided after) -> COMPLETED
-        --  17   (5%):  UNDO_DISCHARGE, no note, not voided, not fulfilled          -> open (NULL)
-        --  18   (5%):  ADMIT,          note,    not voided, fulfilled (BEFORE obs) -> open (NULL) — order matters, proves date comparison is correct
-        --  19   (5%):  DISCHARGE,      no note, not voided, fulfilled (BEFORE obs) -> open (NULL) — same, for DISCHARGE
+        -- Bucket allocation (out of 24) — type x note x voided x fulfillment x visit state:
+        --  0-3  (~17%): ADMIT,          note,    not voided, fulfilled (after)      , OPEN visit    -> COMPLETED
+        --  4-5  (~8%):  ADMIT,          no note, not voided, fulfilled (after)      , OPEN visit    -> COMPLETED
+        --  6-7  (~8%):  ADMIT,          no note, not voided, not fulfilled          , OPEN visit    -> open (NULL)
+        --  8    (~4%):  ADMIT,          no note, VOIDED                             , OPEN visit    -> skipped entirely by migration
+        --  9-10 (~8%):  DISCHARGE,      note,    not voided, fulfilled (after)      , OPEN visit    -> COMPLETED
+        --  11   (~4%):  DISCHARGE,      no note, not voided, not fulfilled          , OPEN visit    -> open (NULL)
+        --  12-13(~8%):  TRANSFER,       note,    not voided, fulfilled (after)      , OPEN visit    -> COMPLETED
+        --  14   (~4%):  TRANSFER,       no note, not voided, not fulfilled          , OPEN visit    -> open (NULL)
+        --  15-16(~8%):  UNDO_DISCHARGE, note,    not voided, fulfilled (DISCHARGE encounter voided after), OPEN visit -> COMPLETED
+        --  17   (~4%):  UNDO_DISCHARGE, no note, not voided, not fulfilled          , OPEN visit    -> open (NULL)
+        --  18   (~4%):  ADMIT,          note,    not voided, fulfilled (BEFORE obs) , OPEN visit    -> open (NULL) — order matters, proves date comparison is correct
+        --  19   (~4%):  DISCHARGE,      no note, not voided, fulfilled (BEFORE obs) , OPEN visit    -> open (NULL) — same, for DISCHARGE
+        --  20   (~4%):  ADMIT,          note,    not voided, not fulfilled          , STOPPED visit -> COMPLETED — closed-visit shortcut wins over "never fulfilled"
+        --  21   (~4%):  TRANSFER,       no note, not voided, fulfilled (BEFORE obs) , STOPPED visit -> COMPLETED — closed-visit shortcut wins even though the per-code check alone would say open
+        --  22   (~4%):  DISCHARGE,      note,    not voided, not fulfilled          , VOIDED visit  -> COMPLETED — same shortcut, via a voided (not just stopped) visit
+        --  23   (~4%):  UNDO_DISCHARGE, no note, not voided, not fulfilled          , STOPPED visit -> COMPLETED — closed-visit shortcut applies to Undo Discharge too
 
         IF bucket BETWEEN 0 AND 3 THEN
-            CALL sp_create_disposition_case(i, @admit_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @admission_encounter_type_id, FALSE);
+            CALL sp_create_disposition_case(i, @admit_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @admission_encounter_type_id, FALSE, 'OPEN');
 
         ELSEIF bucket BETWEEN 4 AND 5 THEN
-            CALL sp_create_disposition_case(i, @admit_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @admission_encounter_type_id, FALSE);
+            CALL sp_create_disposition_case(i, @admit_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @admission_encounter_type_id, FALSE, 'OPEN');
 
         ELSEIF bucket BETWEEN 6 AND 7 THEN
-            CALL sp_create_disposition_case(i, @admit_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, FALSE);
+            CALL sp_create_disposition_case(i, @admit_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, FALSE, 'OPEN');
 
         ELSEIF bucket = 8 THEN
-            CALL sp_create_disposition_case(i, @admit_concept_id, 'NO_NOTE', 'VOIDED', 'NONE', NULL, FALSE);
+            CALL sp_create_disposition_case(i, @admit_concept_id, 'NO_NOTE', 'VOIDED', 'NONE', NULL, FALSE, 'OPEN');
 
         ELSEIF bucket BETWEEN 9 AND 10 THEN
-            CALL sp_create_disposition_case(i, @discharge_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @discharge_encounter_type_id, FALSE);
+            CALL sp_create_disposition_case(i, @discharge_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @discharge_encounter_type_id, FALSE, 'OPEN');
 
         ELSEIF bucket = 11 THEN
-            CALL sp_create_disposition_case(i, @discharge_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, FALSE);
+            CALL sp_create_disposition_case(i, @discharge_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, FALSE, 'OPEN');
 
         ELSEIF bucket BETWEEN 12 AND 13 THEN
-            CALL sp_create_disposition_case(i, @transfer_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @transfer_encounter_type_id, FALSE);
+            CALL sp_create_disposition_case(i, @transfer_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @transfer_encounter_type_id, FALSE, 'OPEN');
 
         ELSEIF bucket = 14 THEN
-            CALL sp_create_disposition_case(i, @transfer_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, FALSE);
+            CALL sp_create_disposition_case(i, @transfer_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, FALSE, 'OPEN');
 
         ELSEIF bucket BETWEEN 15 AND 16 THEN
-            CALL sp_create_disposition_case(i, @undo_discharge_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @discharge_encounter_type_id, TRUE);
+            CALL sp_create_disposition_case(i, @undo_discharge_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_AFTER', @discharge_encounter_type_id, TRUE, 'OPEN');
 
         ELSEIF bucket = 17 THEN
-            CALL sp_create_disposition_case(i, @undo_discharge_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, TRUE);
+            CALL sp_create_disposition_case(i, @undo_discharge_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, TRUE, 'OPEN');
 
         ELSEIF bucket = 18 THEN
-            CALL sp_create_disposition_case(i, @admit_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_BEFORE', @admission_encounter_type_id, FALSE);
+            CALL sp_create_disposition_case(i, @admit_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'FULFILLED_BEFORE', @admission_encounter_type_id, FALSE, 'OPEN');
+
+        ELSEIF bucket = 19 THEN
+            CALL sp_create_disposition_case(i, @discharge_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'FULFILLED_BEFORE', @discharge_encounter_type_id, FALSE, 'OPEN');
+
+        ELSEIF bucket = 20 THEN
+            CALL sp_create_disposition_case(i, @admit_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, FALSE, 'STOPPED');
+
+        ELSEIF bucket = 21 THEN
+            CALL sp_create_disposition_case(i, @transfer_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'FULFILLED_BEFORE', @transfer_encounter_type_id, FALSE, 'STOPPED');
+
+        ELSEIF bucket = 22 THEN
+            CALL sp_create_disposition_case(i, @discharge_concept_id, 'WITH_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, FALSE, 'VOIDED');
 
         ELSE
-            CALL sp_create_disposition_case(i, @discharge_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'FULFILLED_BEFORE', @discharge_encounter_type_id, FALSE);
+            CALL sp_create_disposition_case(i, @undo_discharge_concept_id, 'NO_NOTE', 'NOT_VOIDED', 'NOT_FULFILLED', NULL, TRUE, 'STOPPED');
         END IF;
 
         SET i = i + 1;
