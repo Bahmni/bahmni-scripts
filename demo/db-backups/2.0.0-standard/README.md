@@ -1,8 +1,8 @@
-# Bahmni Standard 1.0.0 Database Backup Images
+# Bahmni Standard 2.0.0 Database Backup Images
 This directory contains the artifacts used to publish the database backup images for OpenMRS, OpenELIS and Odoo.
 
 ### Changes done on OpenMRS Database
-Use mysql:8.0 as the database image while starting up Bahmni. The CIEL and other import happens from Initializer module.
+Use mysql:8.4 as the database image while starting up Bahmni. The CIEL and other import happens from Initializer module.
 
 - Navigate to OpenMRS --> Administration --> Manage Providers --> Neha Anand. Update practitioner type and set available for appointments to true.
 - Assign roles for `doctor`, `registration` users.
