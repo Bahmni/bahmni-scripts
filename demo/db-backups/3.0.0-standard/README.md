@@ -4,4 +4,4 @@ This directory contains the artifacts used to publish the OpenMRS database image
 ### Changes done on OpenMRS Database
 Use mysql:8.4 as the database image while starting up Bahmni.
 
-The image reuses the existing backup files from `demo/db-backups/2.0.0-standard/openmrs/resources` (the dump and checksums are identical to the earlier standard backups). A new backup will be taken after the CIEL upgrade is done.
+The backup files in `openmrs/resources` (`openmrsdb_backup.sql.gz` and `configuration_checksums`) are a copy of the earlier standard backup in `demo/db-backups/2.0.0-standard/openmrs/resources` (the dump and checksums are identical). A new backup will be taken after the CIEL upgrade is done; at that point only the files in `openmrs/resources` need to be replaced, the Dockerfile and workflow stay the same.

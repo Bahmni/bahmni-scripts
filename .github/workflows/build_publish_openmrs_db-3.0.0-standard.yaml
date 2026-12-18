@@ -6,7 +6,6 @@ on:
     paths:
       - .github/workflows/build_publish_openmrs_db-3.0.0-standard.yaml
       - demo/db-backups/3.0.0-standard/openmrs/**
-      - demo/db-backups/2.0.0-standard/openmrs/resources/**
   workflow_dispatch:
 
 env:
