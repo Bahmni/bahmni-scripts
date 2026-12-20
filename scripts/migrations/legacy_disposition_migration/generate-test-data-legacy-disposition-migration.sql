@@ -33,7 +33,10 @@
 --   --   ./data-rollback-legacy-disposition-migration.sh -u <user> -d <db> -b <batch_id>
 -- =============================================================
 
-SET @NUM_CASES = 100000; -- 1 disposition obs per case -> ~100K eligible rows. Change to control volume (see bucket table below)
+-- Respects a value the caller already SET before sourcing this file (per the
+-- header usage example); only falls back to a small, safe default otherwise
+-- — a prior version unconditionally overwrote any caller-set value to 100000.
+SET @NUM_CASES = COALESCE(@NUM_CASES, 1000); -- 1 disposition obs per case -> ~1 eligible row per case (see bucket table below)
 
 -- ─── Dynamically fetch required reference data for this database ──────────
 SET @emrapi_source_id   = (SELECT concept_source_id FROM concept_reference_source WHERE name = 'org.openmrs.module.emrapi' LIMIT 1);
@@ -87,6 +90,10 @@ SET @creator       = (SELECT user_id FROM users WHERE retired = 0 LIMIT 1);
 SELECT patient_id, person_id INTO @patient_id, @person_id FROM patient JOIN person ON person.person_id = patient.patient_id WHERE person.voided = 0 LIMIT 1;
 
 -- ─── Fail fast with a clear message if prerequisite reference data is missing ─
+-- This SELECT alone does not stop execution — a plain top-level .sql file has
+-- no SIGNAL/RETURN available outside a stored routine — so @prereq_ok below
+-- is what actually gates the generation call further down, guaranteeing a
+-- missing prerequisite aborts cleanly instead of producing a partial dataset.
 SELECT
   CASE
     WHEN @disposition_concept_id IS NULL THEN 'ERROR: No concept mapped to emrapi code ''Disposition''. Is the emrapi Disposition concept set installed?'
@@ -102,6 +109,20 @@ SELECT
     WHEN @patient_id IS NULL THEN 'ERROR: No non-voided patient found.'
     ELSE 'OK: all prerequisites resolved.'
   END AS prerequisite_check;
+
+SET @prereq_ok = (
+  @disposition_concept_id IS NOT NULL
+  AND @disposition_set_concept_id IS NOT NULL
+  AND @admit_concept_id IS NOT NULL AND @discharge_concept_id IS NOT NULL
+  AND @transfer_concept_id IS NOT NULL AND @undo_discharge_concept_id IS NOT NULL
+  AND @consultation_encounter_type_id IS NOT NULL
+  AND @admission_encounter_type_id IS NOT NULL AND @discharge_encounter_type_id IS NOT NULL
+  AND @transfer_encounter_type_id IS NOT NULL
+  AND @visit_type_id IS NOT NULL
+  AND @location_id IS NOT NULL
+  AND @creator IS NOT NULL
+  AND @patient_id IS NOT NULL
+);
 
 -- ─── Scratch tracking table (for cleanup — see header) ─────────────────────
 CREATE TABLE IF NOT EXISTS test_bah5286_bulk_visits (
@@ -300,7 +321,17 @@ END$$
 
 DELIMITER ;
 
-CALL generate_test_dispositions(@NUM_CASES);
+-- Prepared-statement guard: a top-level .sql file has no SIGNAL/RETURN to
+-- stop execution outright, so this skips the (potentially large) generation
+-- call entirely via a harmless no-op when a prerequisite above was missing,
+-- instead of running it anyway and producing a partial/inconsistent dataset.
+SET @generate_sql = IF(@prereq_ok, 'CALL generate_test_dispositions(@NUM_CASES)', 'DO 0');
+PREPARE generate_stmt FROM @generate_sql;
+EXECUTE generate_stmt;
+DEALLOCATE PREPARE generate_stmt;
+
+SELECT IF(@prereq_ok, 'Generation ran — see counts above.',
+    'Generation SKIPPED — see prerequisite_check error above.') AS generation_status;
 
 DROP PROCEDURE IF EXISTS sp_create_disposition_case;
 DROP PROCEDURE IF EXISTS generate_test_dispositions;

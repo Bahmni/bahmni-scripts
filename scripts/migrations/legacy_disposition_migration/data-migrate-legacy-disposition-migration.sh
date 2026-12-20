@@ -142,6 +142,21 @@ if [[ "$CONN_TEST" != "1" ]]; then
     exit 1
 fi
 
+# ─── MySQL version check — this script's fulfillment-rule resolution uses
+# JSON_TABLE, only available from MySQL 8.0.4 onward. ───────────────────────────
+DB_VERSION=$("${MYSQL_CMD[@]}" --skip-column-names -e "SELECT VERSION();" 2>/dev/null | cut -d- -f1)
+DB_VERSION_MAJOR=$(echo "$DB_VERSION" | cut -d. -f1)
+DB_VERSION_MINOR=$(echo "$DB_VERSION" | cut -d. -f2)
+DB_VERSION_PATCH=$(echo "$DB_VERSION" | cut -d. -f3)
+if [[ "$DB_VERSION_MAJOR" -lt 8 ]] || { [[ "$DB_VERSION_MAJOR" -eq 8 ]] && [[ "$DB_VERSION_MINOR" -eq 0 ]] && [[ "$DB_VERSION_PATCH" -lt 4 ]]; }; then
+    echo ""
+    echo "  ERROR: This migration requires MySQL 8.0.4 or later (uses JSON_TABLE)."
+    echo "  Detected version: ${DB_VERSION:-unknown}"
+    echo ""
+    rm -f "$LOCK_FILE"
+    exit 1
+fi
+
 # ─── Log file / checkpoint file ────────────────────────────────────────────────
 # One log file per day — all runs (success and failure) append to the same file.
 LOG_FILE="$SCRIPT_DIR/migration_BAH-5286_$(date +%Y%m%d).log"
@@ -334,6 +349,13 @@ WHERE et.retired = 0;
 EOF
 )
         flush_stderr
+        # mysql's --skip-column-names prints the literal string "NULL" for a
+        # SQL NULL — GROUP_CONCAT returns NULL (not empty) when no row
+        # matched, e.g. a misspelled or retired encounter type name in the GP.
+        [[ "$ENC_TYPE_IDS" == "NULL" ]] && ENC_TYPE_IDS=""
+        if [[ -z "$ENC_TYPE_IDS" ]]; then
+            log "WARNING: '$ADT_DISPOSITION_RULES_PROPERTY' lists fulfilledByEncounterTypes for '$CODE' but none matched a non-retired encounter_type name — check for typos. No encounter will ever fulfil $CODE orders from this migration."
+        fi
     fi
 
     FULFILLED_BY_VOIDING=$("${MYSQL_PIPE_CMD[@]}" --skip-column-names 2>"$STDERR_TMP" <<EOF
@@ -376,38 +398,28 @@ log "Fulfillment rules resolved: $RULE_SUMMARY"
 # replicate the live service's visit-less-encounter handling (data_migration.md
 # Section 5).
 fulfiller_status_case_expr() {
+    local branches=""
+    local code enc_ids void_flag
+    for code in $DISPOSITION_CODES; do
+        case "$code" in
+            ADMIT) enc_ids="$ADMIT_ENC_TYPE_IDS"; void_flag="$ADMIT_BY_VOIDING_FLAG" ;;
+            DISCHARGE) enc_ids="$DISCHARGE_ENC_TYPE_IDS"; void_flag="$DISCHARGE_BY_VOIDING_FLAG" ;;
+            TRANSFER) enc_ids="$TRANSFER_ENC_TYPE_IDS"; void_flag="$TRANSFER_BY_VOIDING_FLAG" ;;
+            UNDO_DISCHARGE) enc_ids="$UNDO_DISCHARGE_ENC_TYPE_IDS"; void_flag="$UNDO_DISCHARGE_BY_VOIDING_FLAG" ;;
+        esac
+        branches="${branches}
+  WHEN p.disposition_code = '$code' AND EXISTS (
+    SELECT 1 FROM encounter fe
+    WHERE fe.visit_id = p.visit_id
+      AND fe.encounter_type IN ($enc_ids)
+      AND fe.voided = $void_flag
+      AND (CASE WHEN $void_flag = 1 THEN fe.date_voided ELSE fe.encounter_datetime END) > p.date_activated
+  ) THEN 'COMPLETED'"
+    done
     cat <<SQL
 CASE
   WHEN p.source_obs_voided THEN NULL
-  WHEN p.visit_is_closed THEN 'COMPLETED'
-  WHEN p.disposition_code = 'ADMIT' AND EXISTS (
-    SELECT 1 FROM encounter fe
-    WHERE fe.visit_id = p.visit_id
-      AND fe.encounter_type IN ($ADMIT_ENC_TYPE_IDS)
-      AND fe.voided = $ADMIT_BY_VOIDING_FLAG
-      AND (CASE WHEN $ADMIT_BY_VOIDING_FLAG = 1 THEN fe.date_voided ELSE fe.encounter_datetime END) > p.date_activated
-  ) THEN 'COMPLETED'
-  WHEN p.disposition_code = 'DISCHARGE' AND EXISTS (
-    SELECT 1 FROM encounter fe
-    WHERE fe.visit_id = p.visit_id
-      AND fe.encounter_type IN ($DISCHARGE_ENC_TYPE_IDS)
-      AND fe.voided = $DISCHARGE_BY_VOIDING_FLAG
-      AND (CASE WHEN $DISCHARGE_BY_VOIDING_FLAG = 1 THEN fe.date_voided ELSE fe.encounter_datetime END) > p.date_activated
-  ) THEN 'COMPLETED'
-  WHEN p.disposition_code = 'TRANSFER' AND EXISTS (
-    SELECT 1 FROM encounter fe
-    WHERE fe.visit_id = p.visit_id
-      AND fe.encounter_type IN ($TRANSFER_ENC_TYPE_IDS)
-      AND fe.voided = $TRANSFER_BY_VOIDING_FLAG
-      AND (CASE WHEN $TRANSFER_BY_VOIDING_FLAG = 1 THEN fe.date_voided ELSE fe.encounter_datetime END) > p.date_activated
-  ) THEN 'COMPLETED'
-  WHEN p.disposition_code = 'UNDO_DISCHARGE' AND EXISTS (
-    SELECT 1 FROM encounter fe
-    WHERE fe.visit_id = p.visit_id
-      AND fe.encounter_type IN ($UNDO_DISCHARGE_ENC_TYPE_IDS)
-      AND fe.voided = $UNDO_DISCHARGE_BY_VOIDING_FLAG
-      AND (CASE WHEN $UNDO_DISCHARGE_BY_VOIDING_FLAG = 1 THEN fe.date_voided ELSE fe.encounter_datetime END) > p.date_activated
-  ) THEN 'COMPLETED'
+  WHEN p.visit_is_closed THEN 'COMPLETED'$branches
   ELSE NULL
 END
 SQL
@@ -582,8 +594,13 @@ if [[ "$RESUMED" == "false" ]]; then
 
     START_OBS_ID="$MIN_OBS_ID"
 
-    # Fresh batch ID for this run (not resuming).
+    # Fresh batch ID for this run (not resuming). Captured with set +e: under
+    # plain set -euo pipefail a failing SELECT UUID() would trip set -e right
+    # here, before the fallback below ever ran — same class of bug as the
+    # backup-call fix above.
+    set +e
     BATCH_ID=$("${MYSQL_PIPE_CMD[@]}" --skip-column-names 2>/dev/null <<<"SELECT UUID();" | tr -d '[:space:]')
+    set -e
     if [[ -z "$BATCH_ID" ]]; then
         BATCH_ID="batch_$(date +%Y%m%d_%H%M%S)"
     fi
@@ -645,18 +662,29 @@ else
     read -r -p "  Run data-backup-legacy-disposition-migration.sh now before migrating? [yes/no]: " RUN_BACKUP
     echo ""
     if [[ "$RUN_BACKUP" == "yes" ]]; then
-        BACKUP_ARGS=(-u "$DB_USER" -p "$DB_PASS" -d "$DB_NAME")
+        # No -p here: MYSQL_PWD is already exported above, and the backup
+        # script falls back to it — avoids the password being visible in
+        # `ps` output for the duration of the backup child process.
+        BACKUP_ARGS=(-u "$DB_USER" -d "$DB_NAME")
         if [[ -n "$DOCKER_CONTAINER" ]]; then
             BACKUP_ARGS+=(-c "$DOCKER_CONTAINER")
         else
             BACKUP_ARGS+=(-h "$DB_HOST" -P "$DB_PORT")
         fi
 
-        BACKUP_OUTPUT=$(printf 'yes\n' | "$BACKUP_SCRIPT" "${BACKUP_ARGS[@]}")
+        # Captured with set +e so a non-zero exit (e.g. mysqldump failure)
+        # doesn't trip set -e before $BACKUP_OUTPUT is ever echoed — under
+        # the previous unconditional `set -euo pipefail`, a real failure
+        # here killed the script silently, with the actual mysqldump error
+        # never reaching the log.
+        set +e
+        BACKUP_OUTPUT=$(printf 'yes\n' | "$BACKUP_SCRIPT" "${BACKUP_ARGS[@]}" 2>&1)
+        BACKUP_EXIT=$?
+        set -e
         echo "$BACKUP_OUTPUT"
 
         BACKUP_FILE=$(echo "$BACKUP_OUTPUT" | grep "  File : " | sed 's/.*File : //')
-        if [[ -z "$BACKUP_FILE" || ! -s "$BACKUP_FILE" ]]; then
+        if [[ $BACKUP_EXIT -ne 0 || -z "$BACKUP_FILE" || ! -s "$BACKUP_FILE" ]]; then
             log_error "Backup did not complete successfully. Aborting migration — no changes made."
             exit 1
         fi
@@ -699,13 +727,25 @@ SET @now = NOW();
 -- Disposition obs are migrated too (as a voided order); the note match looks
 -- for a sibling in the same group with the same voided state.
 --
--- Scalar correlated subquery, not a JOIN: a "Disposition Concept Set"
--- obs_group_id is not always one Disposition + one Note pair — real data has
--- multiple disposition actions nested under one shared group obs on the same
--- encounter, each with its own Note. A plain JOIN fans out 1:N and violates
--- uk_source_obs. The subquery instead picks exactly one note — the closest by
--- date_created (ties broken by obs_id) — correctly pairing each disposition
--- with its own note even when several pairs share one group.
+-- Scalar correlated subqueries, not JOINs, for both the note and the
+-- disposition_code lookups below — either one fanning out 1:N would violate
+-- uk_source_obs on insert. A "Disposition Concept Set" obs_group_id is not
+-- always one Disposition + one Note pair (real data has multiple disposition
+-- actions nested under one shared group obs on the same encounter, each with
+-- its own Note), and an answer concept can likewise have more than one
+-- concept_reference_map row (e.g. an emrapi map plus SNOMED/CIEL/ICD) — a
+-- plain JOIN on either would produce more than one tmp_pending row per
+-- source_obs_id. Both subqueries deterministically pick exactly one match.
+--
+-- Note pairing orders by obs_id proximity first, not date_created: obs saved
+-- together in one encounter-save typically share date_created down to the
+-- second, so when a group holds multiple pairs every note candidate ties on
+-- timestamp distance, and a date_created-first ordering hands every
+-- disposition in the group the same (lowest-id) note. obs_ids are assigned
+-- in insert order within a save, so each disposition own note is reliably
+-- the nearest obs_id to it (observed in practice as consecutive ids per
+-- pair); date_created distance is kept only as a tiebreaker for the rare
+-- case of equal obs_id distance.
 DROP TEMPORARY TABLE IF EXISTS tmp_pending;
 CREATE TEMPORARY TABLE tmp_pending AS
 SELECT
@@ -723,9 +763,14 @@ SELECT
       WHERE n.obs_group_id = d.obs_group_id
         AND n.concept_id = $DISPOSITION_NOTE_CONCEPT_ID
         AND n.voided = d.voided
-      ORDER BY ABS(TIMESTAMPDIFF(SECOND, n.date_created, d.date_created)) ASC, n.obs_id ASC
+      ORDER BY ABS(n.obs_id - d.obs_id) ASC, ABS(TIMESTAMPDIFF(SECOND, n.date_created, d.date_created)) ASC
       LIMIT 1) AS note_text,
-    crt.code       AS disposition_code,
+    (SELECT crt.code FROM concept_reference_map crm
+      JOIN concept_reference_term crt ON crt.concept_reference_term_id = crm.concept_reference_term_id
+      JOIN concept_reference_source crs ON crs.concept_source_id = crt.concept_source_id
+      WHERE crm.concept_id = d.value_coded AND crs.name = '$EMRAPI_SOURCE'
+      ORDER BY crm.concept_map_id ASC
+      LIMIT 1) AS disposition_code,
     d.voided       AS source_obs_voided,
     d.voided_by    AS source_obs_voided_by,
     d.date_voided  AS source_obs_date_voided,
@@ -733,11 +778,6 @@ SELECT
 FROM obs d
 JOIN encounter e ON e.encounter_id = d.encounter_id
 LEFT JOIN visit v ON v.visit_id = e.visit_id
-LEFT JOIN concept_reference_map crm
-    ON crm.concept_id = d.value_coded
-LEFT JOIN concept_reference_term crt
-    ON crt.concept_reference_term_id = crm.concept_reference_term_id
-   AND crt.concept_source_id = (SELECT concept_source_id FROM concept_reference_source WHERE name = '$EMRAPI_SOURCE' LIMIT 1)
 WHERE d.concept_id = $DISPOSITION_CONCEPT_ID
   AND d.value_coded IS NOT NULL
   AND d.obs_id BETWEEN $CURRENT_OBS_ID AND $CHUNK_END
@@ -759,10 +799,15 @@ SELECT
     p.patient_id,
     p.encounter_id,
     $OUTPATIENT_CARE_SETTING_ID,
-    -- orderer: provider record for the obs creator person; orderer is NOT
-    -- NULL on orders, and legacy obs can be created by an admin/system user
-    -- with no provider record — fall back to a fixed default provider.
+    -- orderer: prefer the source encounter own recorded provider (who was
+    -- actually there, same source bahmni-core direct-SQL lookups already
+    -- treat as authoritative), then the obs creator own provider record,
+    -- then a fixed default. orderer is NOT NULL on orders, and legacy obs can
+    -- be created by an admin/system user with no provider record at all.
     COALESCE(
+      (SELECT ep.provider_id FROM encounter_provider ep
+        WHERE ep.encounter_id = p.encounter_id AND ep.voided = 0
+        ORDER BY ep.encounter_provider_id LIMIT 1),
       (SELECT pr.provider_id FROM provider pr
          JOIN users u ON u.user_id = p.creator_user_id
         WHERE pr.person_id = u.person_id AND pr.retired = 0
@@ -785,6 +830,15 @@ SELECT
 FROM tmp_pending p;
 SET @rows_inserted = ROW_COUNT();
 
+-- How many orders in this chunk landed on the fixed default provider —
+-- i.e. neither the source encounter nor the obs creator had a usable
+-- provider record. Surfaced in the per-chunk log and final summary so an
+-- unexpectedly high count is visible rather than silently absorbed.
+SELECT COUNT(*) INTO @fallback_provider_count
+FROM orders o
+JOIN tmp_pending p ON o.order_number = CONCAT('ORD-MIG-', p.source_obs_id)
+WHERE o.orderer = $FALLBACK_PROVIDER_ID;
+
 -- Pair each newly inserted order back to its source obs via the unique
 -- order_number minted for it in this same transaction.
 INSERT INTO legacy_disposition_migration_log
@@ -797,7 +851,7 @@ DROP TEMPORARY TABLE IF EXISTS tmp_pending;
 
 COMMIT;
 
-SELECT @rows_inserted;
+SELECT @rows_inserted, @fallback_provider_count;
 EOF
 )
     MYSQL_EXIT=$?
@@ -815,6 +869,10 @@ EOF
     [[ "$CHUNK_MIGRATED" =~ ^[0-9]+$ ]] || CHUNK_MIGRATED=0
     TOTAL_MIGRATED=$(( TOTAL_MIGRATED + CHUNK_MIGRATED ))
 
+    CHUNK_FALLBACK_PROVIDER=$(echo "$CHUNK_OUTPUT" | tail -1 | awk '{print $2}')
+    [[ "$CHUNK_FALLBACK_PROVIDER" =~ ^[0-9]+$ ]] || CHUNK_FALLBACK_PROVIDER=0
+    TOTAL_FALLBACK_PROVIDER=$(( ${TOTAL_FALLBACK_PROVIDER:-0} + CHUNK_FALLBACK_PROVIDER ))
+
     # Checkpoint only updated after a successful commit
     {
         echo "Last completed chunk end obs_id - $CHUNK_END"
@@ -822,7 +880,7 @@ EOF
         echo "Range Min - $MIN_OBS_ID"
         echo "Range Max - $MAX_OBS_ID"
     } > "$CHECKPOINT_FILE"
-    log "Chunk $CHUNK_NUM/$(fmt_num "$TOTAL_CHUNKS") done (obs_id $(fmt_num "$CURRENT_OBS_ID")-$(fmt_num "$CHUNK_END")): migrated=$CHUNK_MIGRATED"
+    log "Chunk $CHUNK_NUM/$(fmt_num "$TOTAL_CHUNKS") done (obs_id $(fmt_num "$CURRENT_OBS_ID")-$(fmt_num "$CHUNK_END")): migrated=$CHUNK_MIGRATED, fallback_provider=$CHUNK_FALLBACK_PROVIDER"
 
     CURRENT_OBS_ID=$(( CHUNK_END + 1 ))
 done
@@ -842,6 +900,7 @@ echo "  ├───────────────────────
 printf "  │  Batch ID                             : %-22s│\n" "$BATCH_ID"
 printf "  │  Chunks processed                     : %-22s│\n" "$(fmt_num "$CHUNK_NUM")"
 printf "  │  Orders created                       : %-22s│\n" "$(fmt_num "$TOTAL_MIGRATED")"
+printf "  │  ...using fallback default provider   : %-22s│\n" "$(fmt_num "${TOTAL_FALLBACK_PROVIDER:-0}")"
 printf "  │  Backup file                          : %-22s│\n" "$( [[ -n "$BACKUP_FILE" ]] && basename "$BACKUP_FILE" || echo "none (skipped)" )"
 printf "  │  Total time elapsed                   : %-22s│\n" "$(format_duration "$TOTAL_ELAPSED")"
 echo "  └──────────────────────────────────────────────────────────────┘"

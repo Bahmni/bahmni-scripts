@@ -41,6 +41,13 @@ if [[ -z "$DB_USER" || -z "$DB_NAME" ]]; then
     usage
 fi
 
+# Falls back to an already-exported MYSQL_PWD (e.g. set by a calling script
+# that already collected the password) before prompting — lets a caller avoid
+# passing the password via -p, which is visible in `ps` output for the
+# duration of the call even though the dump itself never uses -p.
+if [[ -z "$DB_PASS" ]]; then
+    DB_PASS="${MYSQL_PWD:-}"
+fi
 if [[ -z "$DB_PASS" ]]; then
     read -r -s -p "  Enter password for $DB_USER: " DB_PASS
     echo ""

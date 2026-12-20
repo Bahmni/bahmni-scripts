@@ -101,7 +101,7 @@ trap on_exit EXIT
 run_query() {
     local result
     if ! result=$("${MYSQL_CMD[@]}" --skip-column-names -e "$1" 2>"$STDERR_TMP"); then
-        echo "  ERROR: Query failed."
+        echo "  ERROR: Query failed." >&2
         cat "$STDERR_TMP" >&2
         exit 1
     fi
@@ -207,10 +207,9 @@ fi
 # migrated one. A migrated order being voided after the fact is still safe.
 MODIFIED_SINCE=$(run_query "
 SELECT COUNT(*)
-FROM orders o
-JOIN legacy_disposition_migration_log log ON log.migrated_order_id = o.order_id
-WHERE log.batch_id = '$BATCH_ID'
-  AND o.previous_order_id IS NOT NULL;
+FROM orders later
+JOIN legacy_disposition_migration_log log ON later.previous_order_id = log.migrated_order_id
+WHERE log.batch_id = '$BATCH_ID';
 ")
 
 # ─── Warning ──────────────────────────────────────────────────────────────────
@@ -293,3 +292,14 @@ echo "  └───────────────────────
 echo ""
 echo "  Source Observations were not modified."
 echo ""
+
+# Clear migrate's checkpoint, if any — a stale one would let a later "resume
+# from checkpoint" silently skip rows that were just rolled back here. The
+# checkpoint is redundant anyway: legacy_disposition_migration_log's unique
+# key already makes migrate idempotent on its own without it.
+CHECKPOINT_FILE="$(dirname "${BASH_SOURCE[0]}")/legacy_disposition_checkpoint_${DB_NAME}.txt"
+if [[ -f "$CHECKPOINT_FILE" ]]; then
+    rm -f "$CHECKPOINT_FILE"
+    echo "  Cleared migration checkpoint for database '$DB_NAME' (if resuming later, migrate will re-detect its own pending range)."
+    echo ""
+fi

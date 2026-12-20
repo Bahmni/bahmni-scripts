@@ -55,6 +55,23 @@ else
     MYSQL_CMD=(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME")
 fi
 
+STDERR_TMP=$(mktemp /tmp/legacy_disposition_audit_stderr.XXXXXX)
+trap 'rm -f "$STDERR_TMP"' EXIT
+
+# Every query in this script previously discarded stderr (2>/dev/null) — a
+# real SQL error either aborted this set -e script silently with no
+# diagnostic, or, where tolerated, read back as an empty/0 result that looks
+# identical to "nothing pending". This surfaces the actual error instead.
+run_query() {
+    local result
+    if ! result=$("${MYSQL_CMD[@]}" --skip-column-names -e "$1" 2>"$STDERR_TMP"); then
+        echo "  ERROR: Query failed." >&2
+        cat "$STDERR_TMP" >&2
+        exit 1
+    fi
+    printf '%s' "$result"
+}
+
 # ─── Early connectivity check ─────────────────────────────────────────────────
 CONN_TEST=$("${MYSQL_CMD[@]}" --skip-column-names -e "SELECT 1;" 2>&1) || true
 if [[ "$CONN_TEST" != "1" ]]; then
@@ -81,13 +98,13 @@ echo "  Time    : $(date '+%Y-%m-%d %H:%M:%S')"
 echo "============================================================"
 echo ""
 
-DISPOSITION_CONCEPT_ID=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+DISPOSITION_CONCEPT_ID=$(run_query "
   SELECT crm.concept_id
   FROM concept_reference_map crm
   JOIN concept_reference_term crt ON crt.concept_reference_term_id = crm.concept_reference_term_id
   JOIN concept_reference_source crs ON crs.concept_source_id = crt.concept_source_id
   WHERE crs.name = '$EMRAPI_SOURCE' AND crt.code = '$DISPOSITION_CODE'
-  LIMIT 1;" 2>/dev/null | tr -d '[:space:]')
+  LIMIT 1;" | tr -d '[:space:]')
 
 if [[ -z "$DISPOSITION_CONCEPT_ID" ]]; then
     echo "  No concept mapped to emrapi code '$DISPOSITION_CODE' — nothing to audit."
@@ -96,20 +113,20 @@ if [[ -z "$DISPOSITION_CONCEPT_ID" ]]; then
     exit 0
 fi
 
-LOG_TABLE_EXISTS=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+LOG_TABLE_EXISTS=$(run_query "
   SELECT COUNT(*) FROM information_schema.tables
-  WHERE table_schema = DATABASE() AND table_name = 'legacy_disposition_migration_log';" 2>/dev/null | tr -d '[:space:]')
+  WHERE table_schema = DATABASE() AND table_name = 'legacy_disposition_migration_log';" | tr -d '[:space:]')
 
 # ─── Overall counts ─────────────────────────────────────────────────────────
 # Eligible includes voided obs — the migration migrates a voided Disposition
 # obs too, as a voided order, rather than skipping it.
-TOTAL_ELIGIBLE=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+TOTAL_ELIGIBLE=$(run_query "
   SELECT COUNT(*) FROM obs d
-  WHERE d.concept_id = $DISPOSITION_CONCEPT_ID AND d.value_coded IS NOT NULL;" 2>/dev/null | tr -d '[:space:]')
+  WHERE d.concept_id = $DISPOSITION_CONCEPT_ID AND d.value_coded IS NOT NULL;" | tr -d '[:space:]')
 
-VOIDED_COUNT=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+VOIDED_COUNT=$(run_query "
   SELECT COUNT(*) FROM obs d
-  WHERE d.concept_id = $DISPOSITION_CONCEPT_ID AND d.voided = 1 AND d.value_coded IS NOT NULL;" 2>/dev/null | tr -d '[:space:]')
+  WHERE d.concept_id = $DISPOSITION_CONCEPT_ID AND d.voided = 1 AND d.value_coded IS NOT NULL;" | tr -d '[:space:]')
 
 TOTAL_ELIGIBLE=${TOTAL_ELIGIBLE:-0}
 VOIDED_COUNT=${VOIDED_COUNT:-0}
@@ -117,10 +134,10 @@ VOIDED_COUNT=${VOIDED_COUNT:-0}
 BATCH_CNT=0
 TOTAL_MIGRATED=0
 if [[ "$LOG_TABLE_EXISTS" -eq 1 ]]; then
-    BATCH_CNT=$("${MYSQL_CMD[@]}" --skip-column-names -e "
-      SELECT COUNT(DISTINCT batch_id) FROM legacy_disposition_migration_log;" 2>/dev/null | tr -d '[:space:]')
-    TOTAL_MIGRATED=$("${MYSQL_CMD[@]}" --skip-column-names -e "
-      SELECT COUNT(*) FROM legacy_disposition_migration_log;" 2>/dev/null | tr -d '[:space:]')
+    BATCH_CNT=$(run_query "
+      SELECT COUNT(DISTINCT batch_id) FROM legacy_disposition_migration_log;" | tr -d '[:space:]')
+    TOTAL_MIGRATED=$(run_query "
+      SELECT COUNT(*) FROM legacy_disposition_migration_log;" | tr -d '[:space:]')
 fi
 BATCH_CNT=${BATCH_CNT:-0}
 TOTAL_MIGRATED=${TOTAL_MIGRATED:-0}
@@ -137,7 +154,7 @@ fi
 type_counts() {
     local code="$1"
     local eligible migrated
-    eligible=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+    eligible=$(run_query "
       SELECT COUNT(*)
       FROM obs d
       JOIN concept_reference_map crm ON crm.concept_id = d.value_coded
@@ -145,10 +162,10 @@ type_counts() {
       JOIN concept_reference_source crs ON crs.concept_source_id = crt.concept_source_id
       WHERE d.concept_id = $DISPOSITION_CONCEPT_ID
         AND crs.name = '$EMRAPI_SOURCE'
-        AND crt.code = '$code';" 2>/dev/null | tr -d '[:space:]')
+        AND crt.code = '$code';" | tr -d '[:space:]')
     eligible=${eligible:-0}
     if [[ "$LOG_TABLE_EXISTS" -eq 1 ]]; then
-        migrated=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+        migrated=$(run_query "
           SELECT COUNT(*)
           FROM obs d
           JOIN concept_reference_map crm ON crm.concept_id = d.value_coded
@@ -157,7 +174,7 @@ type_counts() {
           JOIN legacy_disposition_migration_log log ON log.source_obs_id = d.obs_id
           WHERE d.concept_id = $DISPOSITION_CONCEPT_ID
             AND crs.name = '$EMRAPI_SOURCE'
-            AND crt.code = '$code';" 2>/dev/null | tr -d '[:space:]')
+            AND crt.code = '$code';" | tr -d '[:space:]')
     else
         migrated=0
     fi
@@ -197,15 +214,15 @@ echo "  +-----------------------------------------------------------------+"
 if [[ "$LOG_TABLE_EXISTS" -eq 1 ]]; then
     printf "  |    Migration batches run         : %-20s|\n" "$(fmt_num "$BATCH_CNT")"
     printf "  |    Total orders created          : %-20s|\n" "$(fmt_num "$TOTAL_MIGRATED")"
-    MIGRATED_VOIDED_COUNT=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+    MIGRATED_VOIDED_COUNT=$(run_query "
       SELECT COUNT(*) FROM orders o
       JOIN legacy_disposition_migration_log log ON log.migrated_order_id = o.order_id
-      WHERE o.voided = 1;" 2>/dev/null | tr -d '[:space:]')
+      WHERE o.voided = 1;" | tr -d '[:space:]')
     MIGRATED_VOIDED_COUNT=${MIGRATED_VOIDED_COUNT:-0}
-    COMPLETED_COUNT=$("${MYSQL_CMD[@]}" --skip-column-names -e "
+    COMPLETED_COUNT=$(run_query "
       SELECT COUNT(*) FROM orders o
       JOIN legacy_disposition_migration_log log ON log.migrated_order_id = o.order_id
-      WHERE o.voided = 0 AND o.fulfiller_status = 'COMPLETED';" 2>/dev/null | tr -d '[:space:]')
+      WHERE o.voided = 0 AND o.fulfiller_status = 'COMPLETED';" | tr -d '[:space:]')
     COMPLETED_COUNT=${COMPLETED_COUNT:-0}
     OPEN_COUNT=$(( TOTAL_MIGRATED - COMPLETED_COUNT - MIGRATED_VOIDED_COUNT ))
     printf "  |      ...with fulfiller_status COMPLETED : %-13s|\n" "$(fmt_num "$COMPLETED_COUNT")"
