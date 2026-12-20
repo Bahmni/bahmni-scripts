@@ -9,6 +9,8 @@ DISPOSITION_NOTE_CODE="DispositionNote"
 ADT_ORDER_TYPE_NAME="ADT Order"
 ADT_DISPOSITION_RULES_PROPERTY="fhir2Extension.adtDispositionRules"
 DISPOSITION_CODES="ADMIT DISCHARGE TRANSFER UNDO_DISCHARGE"
+DISPOSITION_CODES_SQL_LIST=$(printf "'%s'," $DISPOSITION_CODES)
+DISPOSITION_CODES_SQL_LIST=${DISPOSITION_CODES_SQL_LIST%,}
 
 # ─── Argument defaults ────────────────────────────────────────────────────────
 DB_HOST="127.0.0.1"
@@ -781,7 +783,8 @@ LEFT JOIN visit v ON v.visit_id = e.visit_id
 WHERE d.concept_id = $DISPOSITION_CONCEPT_ID
   AND d.value_coded IS NOT NULL
   AND d.obs_id BETWEEN $CURRENT_OBS_ID AND $CHUNK_END
-  AND NOT EXISTS (SELECT 1 FROM legacy_disposition_migration_log log WHERE log.source_obs_id = d.obs_id);
+  AND NOT EXISTS (SELECT 1 FROM legacy_disposition_migration_log log WHERE log.source_obs_id = d.obs_id)
+HAVING disposition_code IN ($DISPOSITION_CODES_SQL_LIST);
 
 -- order_number uses the source obs_id directly (globally unique already) —
 -- a bash-tracked/per-chunk session-variable counter previously minted
