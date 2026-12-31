@@ -6,9 +6,11 @@ Use mysql:8.4 as the database image while starting up Bahmni.
 
 This version holds CIEL **v2026-11-25** (BAH-5126). `3.0.0-standard` (published 2026-12-21) is a copy of the earlier standard backup with CIEL v2024-07-26 and is left unchanged; this folder is a copy of it with the backup (`openmrsdb_backup.sql.gz`) and the saved `configuration_checksums` in `openmrs/resources` replaced by the new ones. The Dockerfile and the workflow differ from 3.0.0 only by the version in their paths and tag.
 
+The database was built and tested with OpenMRS core 2.8.x and needs an OpenMRS 2.8.x image. It has not been tried against the older OpenMRS images (core 2.6.18 and 2.5.14) that the `bahmni-docker` env files still pin.
+
 ### How the backup was built
-- Empty MySQL 8.4 database, OpenMRS core **2.8.10** (`bahmni/openmrs:omrs-2.8-latest`, digest `sha256:f173b37f3f3f9328c160b4f586e1d080a3205073495d5d454327126a7bb27c1a`), config from `standard-config` branch `feature/BAH-5126-ciel-upgrade`.
-- Two-stage start, because core 2.8.10 cannot create its schema on an empty database in one start (it caches a wrong "1.9.x" snapshot guess and then fails at changeset `20090225-1551`, `Unknown column 'retired_reason' in 'location_tag'`):
+- Empty MySQL 8.4 database, OpenMRS core **2.8.10** (`bahmni/openmrs:omrs-2.8-latest`, digest `sha256:f173b37f3f3f9328c160b4f586e1d080a3205073495d5d454327126a7bb27c1a`), config from `standard-config` branch `feature/BAH-5126-ciel-upgrade` at commit `4f5e468` (replace with the merged commit or the config image version once it is merged).
+- Two-stage start, because core 2.8.10 cannot create its schema on an empty database in one start when a runtime properties file already exists at startup, which the Bahmni startup script writes (it caches a wrong "1.9.x" snapshot guess and then fails at changeset `20090225-1551`, `Unknown column 'retired_reason' in 'location_tag'`). The maintainers confirmed it as a core bug on the OpenMRS Talk thread https://talk.openmrs.org/t/fresh-install-on-an-empty-database-fails-on-2-8-x/51169:
   1. `OPENMRS_DB_CREATE_TABLES=true`, `OPENMRS_DB_AUTO_UPDATE=false`: OpenMRS builds the 2.7 schema and waits.
   2. Start the bahmni-reports service (its changelog creates `concept_reference_term_map_view`, which the Medication Administration module needs).
   3. Recreate OpenMRS with `OPENMRS_DB_AUTO_UPDATE=true` on the same database. The OCL import runs once, uninterrupted (about 3.5 hours; each concept save waits for the search index).
@@ -17,11 +19,12 @@ This version holds CIEL **v2026-11-25** (BAH-5126). `3.0.0-standard` (published 
 
 ### Known limits of CIEL v2026-11-25 in this image
 - 9 concepts are missing because a translated name is longer than 255 characters: CIEL 103386, 103403, 103404, 103409, 103424, 159713, 160418, 166179, 170635. 75 mappings also failed: 65 start or end at one of those concepts, and 10 have no source concept URL in the CIEL export itself. The config references none of them.
-- About 19,600 mappings are missing because CIEL reuses a mapping UUID between an active mapping and a retired one (the importer keeps the retired one).
+- About 19,600 mappings are missing because CIEL reuses a mapping UUID between an active mapping and a retired one in the export, and the active one does not end up in the database.
 - CIEL retired Agoral (79911) and Scopolamine (83724) in this edition; they are present but retired.
 - Core 2.6.x rejects about 1,600 more CIEL concepts (a name repeated within one locale); 2.8.10 accepts them. Do not rebuild this image on core 2.6.
 - The first start of an empty database logs one loader line for `relationshiptypes.csv`: a retire row for a relationship type that exists in no earlier backup. It is harmless and comes from the clinic config copy (BAH-3894).
-- An upgrade of an existing database (the previous published image with the new config and zip, one restart after the import) was also tested. The same 9 long-name concepts fail there, plus 3 concepts with an empty name (115957, 131040, 165519, which keep their 2024 content), and 27 mappings that depend on them.
+- An upgrade of an existing database (the previous published image with the new config and zip, one restart after the import) was also tested. The same 9 long-name concepts fail there, plus 3 concepts with an empty name (115957, 131040, 165519, which keep their 2024 content), and 27 mappings (17 start at CIEL 170635, 10 have no source concept URL in the export).
 - Four CIEL v2026-11-25 concepts duplicate emrapi concepts that carry the same `org.openmrs.module.emrapi` mapping: CIEL 169402, 169405, 169406 and 169408 (Inpatient patient disposition, Inpatient disposition construct, Admission denied, Admission to hospital decision). Four guarded Liquibase changesets in the config retire the CIEL copies and keep the emrapi concepts (Disposition, Disposition Set, Deny Admission, Admission), because the Bahmni UI finds the concept named "Disposition" and reads the emrapi codes on its answers.
-- The emrapi codes Presumed, Confirmed, Primary and Secondary are still held by two active concepts each (the emrapi concept and the CIEL concept). The same pairs exist in the 2024 baseline and in Lite; no symptom has been seen and they are left unchanged.
-- Not covered by any check yet: schedulers, the Bahmni web UI flows, OpenELIS, Odoo and DCM4chee.
+- The emrapi codes Presumed, Confirmed, Primary and Secondary are still held by two active concepts each (the emrapi concept and the CIEL concept). The same pairs exist in the 2024 baseline and in Lite; no symptom was seen in the flows that were tested (disposition, admission, IPD dashboard); the old-style diagnosis flow was not tested. They are left unchanged.
+- Tested on the new image: startup on empty volumes, every scheduled task that had never run (no errors except the OpenELIS ones, as there is no OpenELIS container), and the disposition, admission and IPD dashboard flow in the Bahmni web UI.
+- Not covered by any check yet: reports, printing templates, the old-style diagnosis flow, OpenELIS, Odoo, DCM4chee, and the database with OpenMRS images older than 2.8.
